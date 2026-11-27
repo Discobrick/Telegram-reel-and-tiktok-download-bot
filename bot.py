@@ -7,6 +7,7 @@ like 9GAG, Twitter/X, Instagram Reels, TikTok, Facebook Reels, and YouTube Short
 import json
 import sqlite3
 import logging as log
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import traceback
@@ -14,6 +15,7 @@ import asyncio
 import concurrent.futures
 import requests
 from telegram import Update
+from telegram import BotCommand
 from telegram import ReactionTypeEmoji
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, CommandHandler, MessageReactionHandler
 
@@ -50,7 +52,8 @@ log.basicConfig(
     level=log.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        log.FileHandler(ERROR_LOG_FILE),
+        # Rotate: nothing ever truncates this file, and it lives on the data volume
+        RotatingFileHandler(ERROR_LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3),
         log.StreamHandler()
     ]
 )
@@ -82,6 +85,9 @@ db.execute("""CREATE TABLE IF NOT EXISTS sources (
     created_at INTEGER DEFAULT (strftime('%s', 'now')),
     PRIMARY KEY (chat_id, message_id))""")
 db.commit()
+
+# Telegram's bot API refuses uploads larger than 50 MB
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 def _write_preferences():
     """Replace all stored preferences in one transaction: all or nothing."""
@@ -196,6 +202,24 @@ async def toggle_description(update: Update, _context) -> None:
     await update.message.reply_text(f"Video descriptions are now {status} for your downloads in this chat.")
     logger.info("User %s in chat %s set description preference to %s", user_id, chat_id, status)
 
+async def toggle_link(update: Update, _context) -> None:
+    """Toggle including the original link with videos."""
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+
+    user_prefs = get_user_prefs(chat_id, user_id)
+
+    # Toggle the preference
+    user_prefs['show_link'] = not user_prefs.get('show_link', False)
+
+    # Save preferences to persistent storage
+    save_preferences()
+
+    # Confirm to the user
+    status = "enabled" if user_prefs['show_link'] else "disabled"
+    await update.message.reply_text(f"Original links are now {status} for your downloads in this chat.")
+    logger.info("User %s in chat %s set link preference to %s", user_id, chat_id, status)
+
 async def toggle_errors(update: Update, _context) -> None:
     """Toggle showing errors if missing permissions to delete original message."""
     user_id = update.effective_user.id
@@ -287,10 +311,11 @@ def is_facebook_marketplace_url(url):
     try:
         response = requests.head(url, allow_redirects=True, timeout=5)
         return "/marketplace/" in response.url
-    except Exception:
+    except requests.RequestException as e:
+        logger.warning("Could not resolve %s to check for Marketplace: %s", url, str(e))
         return False
 
-def process_single_url(url, update, context, show_description, target_chat_id, target_topic_id):
+def process_single_url(url, update, context, show_description, show_link, target_chat_id, target_topic_id):
     """Process a single URL for download and sending to the user.
 
     This function runs in a separate thread for each URL and returns the result.
@@ -301,40 +326,46 @@ def process_single_url(url, update, context, show_description, target_chat_id, t
         if is_facebook_marketplace_url(url):
             logger.info("Skipping Facebook Marketplace URL: %s", url)
             return None, None, url, None, None, None
-        
+
         if show_description:
             # With descriptions enabled, include video info
             file_path, video_info = download_reel(url, get_description=True)
-            
-            # Create a caption with video information
-            full_caption = format_video_caption(update, video_info)
-            
-            # Check if caption exceeds Telegram's limit
-            if len(full_caption) > 1024:
-                # For the video, use a truncated caption
-                caption = full_caption[:1021] + "..."
-                
-                # Prepare additional messages for the rest of the caption
-                remaining_text = full_caption[1021:]
-                
-                # Split remaining text into chunks of 1024 characters (Telegram message limit)
-                text_chunks = []
-                while remaining_text:
-                    if len(remaining_text) <= 1024:
-                        text_chunks.append(remaining_text)
-                        remaining_text = ""
-                    else:
-                        text_chunks.append(remaining_text[:1021] + "...")
-                        remaining_text = remaining_text[1021:]
-            else:
-                caption = full_caption
-                text_chunks = []
+            full_caption = format_video_caption(update, video_info, url if show_link else None)
         else:
             # Without descriptions, just download the video
             file_path = download_reel(url)
-            caption = from_user(update)
+            full_caption = from_user(update)
+            if show_link:
+                full_caption += f"\n🔗 {url}"
+
+        size = os.path.getsize(file_path)
+        if size > MAX_UPLOAD_BYTES:
+            os.remove(file_path)
+            raise ValueError(
+                f"Video is {size // (1024 * 1024)} MB, over Telegram's 50 MB upload limit"
+            )
+
+        # Check if caption exceeds Telegram's limit
+        if len(full_caption) > 1024:
+            # For the video, use a truncated caption
+            caption = full_caption[:1021] + "..."
+
+            # Prepare additional messages for the rest of the caption
+            remaining_text = full_caption[1021:]
+
+            # Split remaining text into chunks of 1024 characters (Telegram message limit)
             text_chunks = []
-        
+            while remaining_text:
+                if len(remaining_text) <= 1024:
+                    text_chunks.append(remaining_text)
+                    remaining_text = ""
+                else:
+                    text_chunks.append(remaining_text[:1021] + "...")
+                    remaining_text = remaining_text[1021:]
+        else:
+            caption = full_caption
+            text_chunks = []
+
         return True, None, url, file_path, caption, text_chunks
     except Exception as e:
         error_msg = str(e)
@@ -347,7 +378,7 @@ def process_single_url(url, update, context, show_description, target_chat_id, t
             
         return False, error_msg, url, None, None, None
 
-async def download_url_in_thread(url, update, context, show_description, target_chat_id, target_topic_id):
+async def download_url_in_thread(url, update, context, show_description, show_link, target_chat_id, target_topic_id):
     """Run the URL download process in a separate thread.
     
     This function wraps process_single_url to be run in a thread pool executor,
@@ -361,18 +392,25 @@ async def download_url_in_thread(url, update, context, show_description, target_
         # Use run_in_executor to run the CPU-bound download operation in a separate thread
         return await asyncio.get_event_loop().run_in_executor(
             thread_pool,
-            lambda: process_single_url(url, update, context, show_description, target_chat_id, target_topic_id)
+            lambda: process_single_url(url, update, context, show_description, show_link, target_chat_id, target_topic_id)
         )
     except Exception as e:
         logger.error("Error in download thread for URL %s: %s", url, str(e))
-        return False, str(e), url
+        # Must match the 6-tuple shape the caller unpacks
+        return False, str(e), url, None, None, None
 
 async def download(update: Update, context) -> None:
     """Gets video URLs from a telegram message, downloads the videos, and sends messages with them."""
     try:
         await update.message.set_reaction(reaction=ReactionTypeEmoji("👀"))
-        urls = re.findall(r"(https?://\S+)", update.message.text)
-        
+
+        # Forwarded media carries its text in .caption, not .text
+        message_text = update.message.text or update.message.caption or ""
+        # dict.fromkeys de-duplicates while keeping the original order
+        urls = list(dict.fromkeys(re.findall(r"(https?://\S+)", message_text)))
+        if not urls:
+            return
+
         user_id = update.effective_user.id
         chat_id = update.effective_chat.id
         
@@ -383,6 +421,8 @@ async def download(update: Update, context) -> None:
         
         # Check if the user wants descriptions in this chat
         show_description = user_prefs.get('show_description', False)
+        # Check if the user wants the original link included in this chat
+        show_link = user_prefs.get('show_link', False)
         # Allow chat-level overrides for showing deletion errors
         show_errors = chat_prefs.get('show_errors', True)
         silent_failures = chat_prefs.get('silent_failures', False)
@@ -398,13 +438,14 @@ async def download(update: Update, context) -> None:
         
         success_count = 0
         failure_count = 0
-        
+        skipped_count = 0
+
         # Use asyncio.gather with run_in_executor to run downloads in parallel
         tasks = []
         for url in urls:
             # Create a task for each URL to download and process
             task = asyncio.create_task(
-                download_url_in_thread(url, update, context, show_description, target_chat_id, target_topic_id)
+                download_url_in_thread(url, update, context, show_description, show_link, target_chat_id, target_topic_id)
             )
             tasks.append(task)
         
@@ -414,6 +455,7 @@ async def download(update: Update, context) -> None:
         # Process results
         for success, error_msg, url, file_path, caption, text_chunks in results:
             if success is None:
+                skipped_count += 1
                 continue  # silently skip (e.g. Facebook Marketplace links)
             elif success:
                 # Send the video with the caption
@@ -430,8 +472,10 @@ async def download(update: Update, context) -> None:
                             connect_timeout=600,
                             pool_timeout=600,
                         )
-                    
-                    save_source(target_chat_id, sent_message.message_id, url, caption)
+
+                    # /togglelink already put the link in the caption; 🤔 would only duplicate it
+                    if not show_link:
+                        save_source(target_chat_id, sent_message.message_id, url, caption)
 
                     # Send additional messages with the rest of the caption if needed
                     for chunk in text_chunks:
@@ -442,23 +486,19 @@ async def download(update: Update, context) -> None:
                             disable_notification=True,
                             reply_to_message_id=sent_message.message_id
                         )
-                    
-                    # Clean up the file
-                    os.remove(file_path)
+
                     success_count += 1
-                    await update.message.set_reaction(reaction=ReactionTypeEmoji("⚡"))
                 except Exception as e:
                     failure_count += 1
                     logger.error("Error sending video for URL %s: %s", url, str(e))
-                    await update.message.reply_text(f"❌ Failed to send video: {url}\nError: {str(e)[:100]}...")
-
-                try:
-                    await update.effective_message.delete()
-                except Exception as e:
-                    logger.error("Error deleting original message for video URL %s: %s", url, str(e))
-                    if show_errors:
-                        failure_count += 1
-                        await update.message.reply_text(f"❌ Error deleting original message: {url}\nError: {str(e)[:100]}...")
+                    if not silent_failures:
+                        await update.message.reply_text(f"❌ Failed to send video: {url}\nError: {str(e)[:100]}...")
+                finally:
+                    # Always clean up, otherwise failed sends pile up in temp/
+                    try:
+                        os.remove(file_path)
+                    except OSError as e:
+                        logger.warning("Could not remove temp file %s: %s", file_path, str(e))
 
             else:
                 failure_count += 1
@@ -468,16 +508,28 @@ async def download(update: Update, context) -> None:
                     # More specific error message - send to the original chat not the target
                     if "unsupported URL" in error_msg.lower():
                         logger.error(f"❌ Unsupported URL format: {url}")
-                        logger.error(traceback.format_exc())
-                        await update.message.set_reaction(reaction=ReactionTypeEmoji("🖕"))
                     elif "copyright" in error_msg.lower():
                         logger.error(f"❌ Content unavailable due to copyright: {url}")
-                        logger.error(traceback.format_exc())
-                        await update.message.set_reaction(reaction=ReactionTypeEmoji("🖕"))
                     else:
                         logger.error(f"❌ Failed to process URL: {url}\nError: {error_msg[:100]}...")
-                        logger.error(traceback.format_exc())
-                        await update.message.set_reaction(reaction=ReactionTypeEmoji("🖕"))
+                    logger.error(traceback.format_exc())
+
+        # One reaction for the whole message, so mixed results don't fight over it
+        if not silent_failures:
+            if failure_count:
+                await update.message.set_reaction(reaction=ReactionTypeEmoji("🖕"))
+            elif success_count:
+                await update.message.set_reaction(reaction=ReactionTypeEmoji("⚡"))
+
+        # Only delete the original once, and only if nothing failed — otherwise
+        # we'd destroy the links the user still needs to retry
+        if success_count and not failure_count and not skipped_count:
+            try:
+                await update.effective_message.delete()
+            except Exception as e:
+                logger.error("Error deleting original message: %s", str(e))
+                if show_errors and not silent_failures:
+                    await update.message.reply_text(f"❌ Error deleting original message.\nError: {str(e)[:100]}...")
 
     except Exception as e:
         await update.message.set_reaction(reaction=ReactionTypeEmoji("👎"))
@@ -487,16 +539,24 @@ async def download(update: Update, context) -> None:
         # Ensure directory for failed links log exists
         os.makedirs(os.path.dirname(FAILED_LINKS_LOG_FILE), exist_ok=True)
         with open(FAILED_LINKS_LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(f"{update.message.text} - General error: {str(e)}\n")
+            f.write(f"{update.message.text or update.message.caption} - General error: {str(e)}\n")
 
-def format_video_caption(update, video_info):
+def format_video_caption(update, video_info, url=None):
     """Format video information into a caption."""
     # Start with the user info
-    caption = from_user(update) + "\n\n"
-    
-    # Add video information
-    caption += f"📹 *{video_info.get('title', 'No title')}*\n"
-    
+    caption = from_user(update) + "\n"
+
+    # The link goes near the top so a long description can't push it past the
+    # 1024 char caption limit and into a follow-up message
+    if url:
+        caption += f"🔗 {url}\n"
+
+    caption += "\n"
+
+    # Add video information. No markdown markers: descriptions are scraped and
+    # would need escaping, and the send calls don't set parse_mode anyway
+    caption += f"📹 {video_info.get('title', 'No title')}\n"
+
     # Add uploader if available
     if video_info.get('uploader') and video_info.get('uploader') != 'Unknown uploader':
         caption += f"👤 {video_info.get('uploader')}\n"
@@ -549,8 +609,10 @@ async def help_command(update: Update, _context) -> None:
         "/help - Show this help message\n"
         "/report - Generate a report of failed downloads\n"
         "/toggledesc - Toggle video descriptions on/off\n"
+        "/togglelink - Toggle including the original link on/off\n"
         "/togglesilent - Toggle silent failure mode (no error reactions/messages)\n"
         "/togglesource - Toggle adding the source link when someone reacts 🤔 to a video\n"
+        "/toggleerrors - Toggle message-deletion error reports on/off\n"
         "/settopic - Set current chat/topic as target for downloads\n"
         "/cleartopic - Clear target chat/topic setting\n\n"
         "📱 *Supported Platforms*:\n"
@@ -620,13 +682,28 @@ async def create_failed_link_report(update: Update, _context) -> None:
         logger.error("Error generating report: %s", str(e))
         await update.message.reply_text(f"Error generating report: {str(e)}")
 
+async def register_commands(app) -> None:
+    """Publish the command list so Telegram offers autocomplete."""
+    await app.bot.set_my_commands([
+        BotCommand("start", "Start the bot"),
+        BotCommand("help", "Show the help message"),
+        BotCommand("report", "Generate a report of failed downloads"),
+        BotCommand("toggledesc", "Toggle video descriptions on/off"),
+        BotCommand("togglelink", "Toggle including the original link on/off"),
+        BotCommand("togglesilent", "Toggle silent failure mode"),
+        BotCommand("togglesource", "Toggle source link on 🤔 reaction"),
+        BotCommand("toggleerrors", "Toggle message-deletion error reports"),
+        BotCommand("settopic", "Set this chat/topic as download target"),
+        BotCommand("cleartopic", "Clear the target chat/topic"),
+    ])
+
 def main():
     """Start the bot."""
     # Load preferences from persistent storage
     load_preferences()
 
     # Create the Application and pass the bot's token
-    app = ApplicationBuilder().token(os.environ.get("BOT_API_KEY")).build()
+    app = ApplicationBuilder().token(os.environ.get("BOT_API_KEY")).post_init(register_commands).build()
 
     # Define regex patterns for each platform
     url_patterns = {
@@ -650,6 +727,9 @@ def main():
 
     # Add handlers for preferences (as commands now)
     app.add_handler(CommandHandler("toggledesc", toggle_description))
+    app.add_handler(CommandHandler("togglelink", toggle_link))
+    app.add_handler(CommandHandler("toggleerrors", toggle_errors))
+    # Kept for anyone with the old name in muscle memory
     app.add_handler(CommandHandler("toggle_errors", toggle_errors))
     app.add_handler(CommandHandler("togglesilent", toggle_silent))
     app.add_handler(CommandHandler("togglesource", toggle_source))

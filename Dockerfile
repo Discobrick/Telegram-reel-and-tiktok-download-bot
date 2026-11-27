@@ -7,10 +7,13 @@ RUN apt-get update && \
     apt-get install -y ffmpeg npm && \
     npm install -g deno && \
     rm -rf /var/lib/apt/lists/* && \
-    pip3 install requests python-telegram-bot==22.8 -U --pre "yt-dlp[default]"
+    pip3 install --no-cache-dir requests python-telegram-bot==22.8 -U --pre "yt-dlp[default]"
+
+# Entrypoint upgrades yt-dlp into here on start; /data is the persistent volume
+ENV PYTHONUSERBASE=/data/pip
 
 # Create data directory and log files with proper permissions
-RUN mkdir -p /data && \
+RUN mkdir -p /data/pip && \
     touch /data/error.log && \
     touch /data/failed_links.log && \
     chown -R 1200:1200 /app && \
@@ -24,7 +27,6 @@ RUN mkdir -p /data && \
 
 COPY bot.py .
 COPY scraper.py .
+COPY --chmod=755 entrypoint.sh .
 
-ENTRYPOINT ["python3"]
-
-CMD ["-u", "bot.py"]
+ENTRYPOINT ["./entrypoint.sh"]

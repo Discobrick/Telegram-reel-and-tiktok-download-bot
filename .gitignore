@@ -154,3 +154,5 @@ $RECYCLE.BIN/
 *.db
 *.db-journal
 *.migrated
+# Downloaded video scratch space
+temp/
