@@ -150,3 +150,7 @@ $RECYCLE.BIN/
 
 # Linux
 *~
+# Bot runtime data
+*.db
+*.db-journal
+*.migrated

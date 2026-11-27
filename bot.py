@@ -5,21 +5,24 @@ This module provides a Telegram bot that can download videos from platforms
 like 9GAG, Twitter/X, Instagram Reels, TikTok, Facebook Reels, and YouTube Shorts.
 """
 import json
+import sqlite3
 import logging as log
 import os
 import re
 import traceback
 import asyncio
 import concurrent.futures
+import requests
 from telegram import Update
 from telegram import ReactionTypeEmoji
-from telegram.ext import ApplicationBuilder, MessageHandler, filters, CommandHandler
+from telegram.ext import ApplicationBuilder, MessageHandler, filters, CommandHandler, MessageReactionHandler
 
 from scraper import download_reel
 
 # File path for persistent preferences - using /data for the named Docker volume
 PREFERENCES_FILE = os.environ.get('PREFERENCES_FILE', '/data/preferences.json')
 DATA_DIR = os.path.dirname(PREFERENCES_FILE)
+SOURCE_REACTION = "🤔"
 
 # Create a fallback directory for logs if DATA_DIR isn't writable
 try:
@@ -40,6 +43,7 @@ except (IOError, PermissionError):
 # Log files paths
 ERROR_LOG_FILE = os.environ.get('ERROR_LOG_FILE', os.path.join(LOG_DIR, 'error.log'))
 FAILED_LINKS_LOG_FILE = os.environ.get('FAILED_LINKS_LOG_FILE', os.path.join(LOG_DIR, 'failed_links.log'))
+DB_FILE = os.environ.get('DB_FILE', os.path.join(LOG_DIR, 'bot.db'))
 
 # Configure logging to file and console
 log.basicConfig(
@@ -62,61 +66,106 @@ preferences = {}
 MAX_WORKERS = os.environ.get('MAX_WORKERS', 5)
 thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=int(MAX_WORKERS))
 
-def load_preferences():
-    """Load preferences from file if it exists."""
-    global preferences
-    try:
-        if os.path.exists(PREFERENCES_FILE):
-            with open(PREFERENCES_FILE, 'r', encoding='utf-8') as f:
-                try:
-                    # JSON can't use integers as keys, so they're stored as strings
-                    # We need to convert them back to integers
-                    string_prefs = json.load(f)
-                except json.JSONDecodeError:
-                    logger.warning("Preferences file %s is empty or corrupted; reinitializing", PREFERENCES_FILE)
-                    preferences = {}
-                    save_preferences()
-                    return
+# All access happens on the event loop thread, so one module-level connection is fine.
+db = sqlite3.connect(DB_FILE)
+# One row per (chat, user); user_id 0 holds chat-wide settings. data is the prefs dict as JSON.
+# ponytail: JSON blob per row keeps the in-memory dict and every handler unchanged;
+# split into columns only if you ever need to query by a single setting
+db.execute("""CREATE TABLE IF NOT EXISTS preferences (
+    chat_id INTEGER, user_id INTEGER, data TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id))""")
+# Sent videos awaiting a possible source reveal.
+# Caption is stored because reaction updates don't include the message content.
+# ponytail: rows are never pruned (~200 bytes/video); DELETE WHERE created_at < ... if it ever matters
+db.execute("""CREATE TABLE IF NOT EXISTS sources (
+    chat_id INTEGER, message_id INTEGER, url TEXT, caption TEXT,
+    created_at INTEGER DEFAULT (strftime('%s', 'now')),
+    PRIMARY KEY (chat_id, message_id))""")
+db.commit()
 
-                preferences = {
-                    int(chat_id): {
-                        int(user_id): prefs 
-                        for user_id, prefs in chat_prefs.items()
-                    }
-                    for chat_id, chat_prefs in string_prefs.items()
-                }
-            logger.info("Preferences loaded from %s", PREFERENCES_FILE)
-        else:
-            logger.info("No preferences file found at %s, using empty preferences", PREFERENCES_FILE)
-            # Create the directory if it doesn't exist
-            os.makedirs(os.path.dirname(PREFERENCES_FILE), exist_ok=True)
-            # Initialize empty preferences file
-            save_preferences()
-    except Exception as e:
-        logger.error("Failed to load preferences: %s", str(e))
-        # Continue with empty preferences if loading fails
+def _write_preferences():
+    """Replace all stored preferences in one transaction: all or nothing."""
+    with db:
+        db.execute("DELETE FROM preferences")
+        db.executemany("INSERT INTO preferences (chat_id, user_id, data) VALUES (?, ?, ?)",
+                       [(chat_id, user_id, json.dumps(prefs))
+                        for chat_id, chat_prefs in preferences.items()
+                        for user_id, prefs in chat_prefs.items()])
+
+def migrate_json_preferences():
+    """One-time import of the legacy preferences.json; the file is kept as .migrated afterwards."""
+    global preferences
+    if not os.path.exists(PREFERENCES_FILE):
+        return
+    try:
+        with open(PREFERENCES_FILE, 'r', encoding='utf-8') as f:
+            string_prefs = json.load(f)
+        # JSON keys are strings; convert back to ints
+        preferences = {int(chat_id): {int(user_id): prefs for user_id, prefs in chat_prefs.items()}
+                       for chat_id, chat_prefs in string_prefs.items()}
+        _write_preferences()
+    except (OSError, ValueError, AttributeError, sqlite3.Error) as e:
+        # Leave the JSON file in place so the next start retries
+        logger.error("Failed to migrate %s, starting with empty preferences: %s", PREFERENCES_FILE, str(e))
+        preferences = {}
+        return
+    try:
+        os.replace(PREFERENCES_FILE, PREFERENCES_FILE + '.migrated')
+    except OSError as e:
+        logger.warning("Migrated preferences but could not rename %s: %s", PREFERENCES_FILE, str(e))
+    logger.info("Migrated %d chats from %s to %s", len(preferences), PREFERENCES_FILE, DB_FILE)
+
+def load_preferences():
+    """Load preferences from SQLite, importing the legacy JSON file on first run."""
+    global preferences
+    preferences = {}
+    for chat_id, user_id, data in db.execute("SELECT chat_id, user_id, data FROM preferences"):
+        preferences.setdefault(chat_id, {})[user_id] = json.loads(data)
+    if not preferences:
+        migrate_json_preferences()
+    logger.info("Preferences loaded from %s", DB_FILE)
 
 def save_preferences():
-    """Save preferences to file."""
+    """Save preferences to SQLite."""
     try:
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(PREFERENCES_FILE), exist_ok=True)
-        
-        # Convert integer keys to strings for JSON serialization
-        string_prefs = {
-            str(chat_id): {
-                str(user_id): prefs 
-                for user_id, prefs in chat_prefs.items()
-            }
-            for chat_id, chat_prefs in preferences.items()
-        }
-        
-        with open(PREFERENCES_FILE, 'w', encoding='utf-8') as f:
-            json.dump(string_prefs, f, indent=2)
-        
-        logger.info("Preferences saved to %s", PREFERENCES_FILE)
-    except Exception as e:
+        _write_preferences()
+        logger.info("Preferences saved to %s", DB_FILE)
+    except sqlite3.Error as e:
         logger.error("Failed to save preferences: %s", str(e))
+
+def save_source(chat_id, message_id, url, caption):
+    try:
+        db.execute("INSERT OR REPLACE INTO sources (chat_id, message_id, url, caption) VALUES (?, ?, ?, ?)",
+                   (chat_id, message_id, url, caption))
+        db.commit()
+    except sqlite3.Error as e:
+        logger.error("Failed to save source for %s:%s: %s", chat_id, message_id, str(e))
+
+async def reveal_source(update: Update, context) -> None:
+    """Append the source link to a bot video when someone reacts with 🤔. One-way: the row is consumed."""
+    reaction = update.message_reaction
+    if not any(getattr(r, 'emoji', None) == SOURCE_REACTION for r in reaction.new_reaction):
+        return
+    chat_id, message_id = reaction.chat.id, reaction.message_id
+    if not preferences.get(chat_id, {}).get(0, {}).get('source_reveal', True):
+        return
+    row = db.execute("SELECT url, caption FROM sources WHERE chat_id = ? AND message_id = ?",
+                     (chat_id, message_id)).fetchone()
+    if row is None:
+        return  # not our video, or link already added
+    url, caption = row
+    new_caption = f"{caption}\n\n🔗 {url}"
+    try:
+        if len(new_caption) <= 1024:
+            await context.bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=new_caption)
+        else:  # caption already full (long description): reply with the link instead
+            await context.bot.send_message(chat_id=chat_id, text=f"🔗 {url}",
+                                           reply_to_message_id=message_id, disable_notification=True)
+    except Exception as e:
+        logger.error("Failed to reveal source for %s:%s: %s", chat_id, message_id, str(e))
+        return  # row kept so a later reaction can retry
+    db.execute("DELETE FROM sources WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+    db.commit()
 
 def get_user_prefs(chat_id, user_id):
     """Get user preferences for a specific chat."""
@@ -178,6 +227,17 @@ async def toggle_silent(update: Update, _context) -> None:
     status = "enabled" if chat_prefs['silent_failures'] else "disabled"
     await update.message.reply_text(f"Silent failure mode is now {status} for this chat.")
     logger.info("User %s in chat %s set silent_failures to %s", user_id, chat_id, status)
+
+async def toggle_source(update: Update, _context) -> None:
+    """Toggle revealing the source link when someone reacts 🤔 to a video."""
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    chat_prefs = get_user_prefs(chat_id, 0)
+    chat_prefs['source_reveal'] = not chat_prefs.get('source_reveal', True)
+    save_preferences()
+    status = "enabled" if chat_prefs['source_reveal'] else "disabled"
+    await update.message.reply_text(f"Source link on {SOURCE_REACTION} reaction is now {status} for this chat.")
+    logger.info("User %s in chat %s set source_reveal to %s", user_id, chat_id, status)
 
 async def set_topic_channel(update: Update, _context) -> None:
     """Set current topic/channel as target for video downloads."""
@@ -371,6 +431,8 @@ async def download(update: Update, context) -> None:
                             pool_timeout=600,
                         )
                     
+                    save_source(target_chat_id, sent_message.message_id, url, caption)
+
                     # Send additional messages with the rest of the caption if needed
                     for chunk in text_chunks:
                         await context.bot.send_message(
@@ -488,6 +550,7 @@ async def help_command(update: Update, _context) -> None:
         "/report - Generate a report of failed downloads\n"
         "/toggledesc - Toggle video descriptions on/off\n"
         "/togglesilent - Toggle silent failure mode (no error reactions/messages)\n"
+        "/togglesource - Toggle adding the source link when someone reacts 🤔 to a video\n"
         "/settopic - Set current chat/topic as target for downloads\n"
         "/cleartopic - Clear target chat/topic setting\n\n"
         "📱 *Supported Platforms*:\n"
@@ -589,6 +652,7 @@ def main():
     app.add_handler(CommandHandler("toggledesc", toggle_description))
     app.add_handler(CommandHandler("toggle_errors", toggle_errors))
     app.add_handler(CommandHandler("togglesilent", toggle_silent))
+    app.add_handler(CommandHandler("togglesource", toggle_source))
     app.add_handler(CommandHandler("settopic", set_topic_channel))
     app.add_handler(CommandHandler("cleartopic", clear_topic_channel))
 
@@ -602,10 +666,14 @@ def main():
 
     app.add_handler(MessageHandler(filters.Regex(combined_pattern), download))
     app.add_handler(MessageHandler(filters.Regex(r".*banana*."), test_func))
+    # Only per-user reaction updates; anonymous count updates carry no message_reaction
+    app.add_handler(MessageReactionHandler(
+        reveal_source, message_reaction_types=MessageReactionHandler.MESSAGE_REACTION_UPDATED))
 
     # Start the Bot
     logger.info("Bot started")
-    app.run_polling()
+    # Reaction updates are only delivered when explicitly requested
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == '__main__':
     main()

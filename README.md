@@ -106,4 +106,6 @@ The bot logs failed download attempts and can generate reports with the `/report
 - When processing links, the bot will react with emojis to show progress
 - The original message containing links will be deleted after processing
 - Videos are temporarily stored and automatically cleaned up after sending
-- User preferences are stored in `/app/data/preferences.json` and persist across container restarts
+- User preferences and video source links are stored in SQLite at `/data/bot.db` and persist across container restarts
+- An existing `/data/preferences.json` is imported automatically on first start and renamed to `preferences.json.migrated`
+- React 🤔 to a video the bot posted to append its source link (one-way; toggle per chat with `/togglesource`)
